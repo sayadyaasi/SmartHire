@@ -1,0 +1,15 @@
+.venv/
+node_modules/
+frontend/dist/
+__pycache__/
+*.py[cod]
+.env
+resumeai.db
+resumeai.db-shm
+resumeai.db-wal
+resumeai.pre-migration-*.db.bak
+migration-backups/
+uploads/*
+!uploads/.gitkeep
+venv/
+smarthire_sharing.zip
