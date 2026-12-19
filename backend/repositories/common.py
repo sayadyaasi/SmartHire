@@ -1,17 +1,36 @@
-from typing import Any
+import json
+from datetime import datetime
 
 
-def query_all(table: Any, **kwargs: Any) -> list[dict]:
-    items = []
-    request = dict(kwargs)
-    while True:
-        response = table.query(**request)
-        items.extend(response.get("Items", []))
-        next_key = response.get("LastEvaluatedKey")
-        if not next_key:
-            return items
-        request["ExclusiveStartKey"] = next_key
+def integer_id(value: str | int | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
-def without_keys(item: dict) -> dict:
-    return {key: value for key, value in item.items() if key not in {"PK", "SK"}}
+def isoformat(value: datetime | str | None) -> str:
+    if value is None:
+        return ""
+    return value.isoformat() if isinstance(value, datetime) else str(value)
+
+
+def datetime_value(value: datetime | str | None) -> datetime | None:
+    if value is None or isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def json_list(value: str | None) -> list:
+    if not value:
+        return []
+    result = json.loads(value)
+    if not isinstance(result, list):
+        raise ValueError("Stored JSON value is not a list.")
+    return result
+
+
+def json_text(value: list) -> str:
+    return json.dumps(value, ensure_ascii=False)

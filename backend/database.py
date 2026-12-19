@@ -1,32 +1,73 @@
-from functools import lru_cache
+from typing import Generator
 
-import boto3
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Engine, URL
+from sqlalchemy.orm import sessionmaker
 
-from backend.config import AWS_REGION, DYNAMODB_ENDPOINT_URL, DYNAMODB_TABLES
-from backend.repositories import DynamoDBRepositories
+from backend.config import DATABASE_PATH
+from backend.models import Base
+from backend.repositories.core import SQLiteRepositories
 
 
-@lru_cache(maxsize=1)
-def get_dynamodb_resource():
-    return boto3.resource(
-        "dynamodb",
-        region_name=AWS_REGION,
-        endpoint_url=DYNAMODB_ENDPOINT_URL,
+def create_database_engine(database_path=DATABASE_PATH) -> Engine:
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(
+        URL.create("sqlite", database=str(database_path)),
+        connect_args={"check_same_thread": False},
     )
 
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _record) -> None:
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
 
-def get_db() -> DynamoDBRepositories:
-    resource = get_dynamodb_resource()
-    return DynamoDBRepositories(
-        users=resource.Table(DYNAMODB_TABLES["users"]),
-        jobs=resource.Table(DYNAMODB_TABLES["jobs"]),
-        resumes=resource.Table(DYNAMODB_TABLES["resumes"]),
-        applications=resource.Table(DYNAMODB_TABLES["applications"]),
-        client=resource.meta.client,
-    )
+    return engine
 
 
-def verify_tables() -> None:
-    resource = get_dynamodb_resource()
-    for table_name in DYNAMODB_TABLES.values():
-        resource.Table(table_name).load()
+engine = create_database_engine()
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def initialize_database(bind: Engine = engine) -> None:
+    Base.metadata.create_all(bind=bind)
+    with bind.begin() as connection:
+        duplicates = connection.execute(text(
+            "SELECT 1 FROM candidates "
+            "WHERE candidate_user_id IS NOT NULL AND job_id IS NOT NULL "
+            "GROUP BY candidate_user_id, job_id HAVING COUNT(*) > 1 LIMIT 1"
+        )).first()
+        if duplicates:
+            raise RuntimeError(
+                "SQLite contains duplicate candidate/job applications; "
+                "the uniqueness migration stopped without changing application records."
+            )
+        duplicate_emails = connection.execute(text(
+            "SELECT 1 FROM users GROUP BY lower(trim(email)) HAVING COUNT(*) > 1 LIMIT 1"
+        )).first()
+        if duplicate_emails:
+            raise RuntimeError(
+                "SQLite contains duplicate case-insensitive account emails; "
+                "the uniqueness migration stopped without changing account records."
+            )
+        connection.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email_normalized "
+            "ON users(lower(trim(email)))"
+        ))
+        connection.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_candidates_account_job "
+            "ON candidates(candidate_user_id, job_id) "
+            "WHERE candidate_user_id IS NOT NULL AND job_id IS NOT NULL"
+        ))
+
+
+def get_db() -> Generator[SQLiteRepositories, None, None]:
+    session = SessionLocal()
+    try:
+        yield SQLiteRepositories(session)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()

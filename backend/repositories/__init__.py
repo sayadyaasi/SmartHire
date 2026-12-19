@@ -1,3 +1,3 @@
-from backend.repositories.core import DynamoDBRepositories
+from backend.repositories.core import SQLiteRepositories
 
-__all__ = ["DynamoDBRepositories"]
+__all__ = ["SQLiteRepositories"]

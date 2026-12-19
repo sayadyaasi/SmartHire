@@ -2,16 +2,15 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from sqlalchemy.exc import IntegrityError
 
 from backend.application_views import application_payload
 from backend.config import MAX_UPLOAD_BYTES, PROJECT_ROOT, UPLOAD_DIR
 from backend.database import get_db
 from backend.models import User
 from backend.ranking import rank_resume
-from backend.repositories.applications import make_analysis, make_application
 from backend.resume_parser import extract_email, extract_name, extract_pdf_text, extract_skills
 from backend.security import require_role
 
@@ -32,8 +31,7 @@ async def read_pdf(upload: UploadFile) -> tuple[bytes, str, str]:
     return content, text, filename
 
 
-def _delete_resume_and_file(db, resume_id: str, stored_path: Path) -> None:
-    db.resumes.delete(resume_id)
+def _delete_stored_file(stored_path: Path) -> None:
     stored_path.unlink(missing_ok=True)
 
 
@@ -49,70 +47,60 @@ def persist_application(
     analysis_data = rank_resume(extracted_text, job["description"], job.get("required_skills", []))
     applicant_name = extract_name(extracted_text) or candidate_user.name
     applicant_email = extract_email(extracted_text) or candidate_user.email
-    application_id = uuid.uuid4().hex
-    resume_id = uuid.uuid4().hex
     uploaded_at = datetime.now(timezone.utc).isoformat()
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    stored_path = UPLOAD_DIR / f"{resume_id}.pdf"
+    stored_path = UPLOAD_DIR / f"{uuid.uuid4().hex}.pdf"
     stored_path.write_bytes(content)
-    metadata = {
-        "resume_id": resume_id,
-        "application_id": application_id,
-        "candidate_user_id": candidate_user.id,
-        "uploaded_at": uploaded_at,
-        "uploaded_at_resume_id": f"{uploaded_at}#{resume_id}",
-        "filename": filename,
-        "file_path": stored_path.relative_to(PROJECT_ROOT).as_posix(),
-    }
-    analysis = make_analysis(resume_id, job["job_id"], analysis_data)
-    analysis.update({
-        "candidate_name": applicant_name,
-        "candidate_email": applicant_email,
-    })
-    application = make_application(
-        application_id=application_id,
-        recruiter_id=job["recruiter_id"],
-        candidate_user_id=candidate_user.id,
-        job_id=job["job_id"],
-        name=applicant_name,
-        email=applicant_email,
-        skills=skills,
-        status="review",
-        created_at=uploaded_at,
-        resume_ids=[resume_id],
-        analysis=analysis,
-    )
-    application["score_sort_key"] = f"{analysis['score']:06.2f}#{uploaded_at}#{application_id}"
-    activity = {
-        "filename": filename,
-        "candidate_name": applicant_name,
-        "candidate_user_id": candidate_user.id,
-        "status": "processed",
-        "message": f"Resume analyzed for {job['title']}.",
-        "uploaded_at": uploaded_at,
-    }
 
     try:
-        db.resumes.create(metadata, extracted_text)
-        db.applications.create_application(application, analysis, activity)
-    except ClientError as exc:
-        _delete_resume_and_file(db, resume_id, stored_path)
-        if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
-            raise HTTPException(
-                status_code=409,
-                detail="You have already applied for this opening. View your application to track its status.",
-            ) from exc
-        raise
+        with db.atomic():
+            application = db.applications.create_application(
+                recruiter_id=job["recruiter_id"],
+                candidate_user_id=candidate_user.id,
+                job_id=job["job_id"],
+                name=applicant_name,
+                email=applicant_email,
+                skills=skills,
+                status="review",
+                created_at=uploaded_at,
+            )
+            resume = db.resumes.create(
+                application_id=application["application_id"],
+                filename=filename,
+                file_path=stored_path.relative_to(PROJECT_ROOT).as_posix(),
+                extracted_text=extracted_text,
+                uploaded_at=uploaded_at,
+            )
+            db.applications.create_analysis(
+                application_id=application["application_id"],
+                resume_id=resume["resume_id"],
+                job_id=job["job_id"],
+                values=analysis_data,
+            )
+            db.applications.create_upload_history(
+                recruiter_id=job["recruiter_id"],
+                application_id=application["application_id"],
+                filename=filename,
+                status="processed",
+                message=f"Resume analyzed for {job['title']}.",
+                uploaded_at=uploaded_at,
+            )
+    except IntegrityError as exc:
+        _delete_stored_file(stored_path)
+        raise HTTPException(
+            status_code=409,
+            detail="You have already applied for this opening. View your application to track its status.",
+        ) from exc
     except Exception:
-        _delete_resume_and_file(db, resume_id, stored_path)
+        _delete_stored_file(stored_path)
         raise
 
     return {
         "status": "success",
-        "candidate_id": application_id,
+        "candidate_id": application["application_id"],
         "candidate_name": applicant_name,
         "email": applicant_email,
-        "resume_id": resume_id,
+        "resume_id": resume["resume_id"],
         "job_id": job["job_id"],
         "job_title": job["title"],
         **analysis_data,

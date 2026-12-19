@@ -1,61 +1,78 @@
-from boto3.dynamodb.conditions import Key
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from backend.repositories.common import query_all
+from backend.models import CandidateRecord, ResumeRecord, utcnow
+from backend.repositories.common import datetime_value, integer_id, isoformat
 
 
 class ResumesRepository:
-    def __init__(self, table):
-        self.table = table
+    def __init__(self, session: Session):
+        self.session = session
 
-    def create(self, metadata: dict, extracted_text: str) -> None:
-        self.table.put_item(
-            Item={"resume_id": metadata["resume_id"], "SK": "RESUME", **metadata},
-            ConditionExpression="attribute_not_exists(resume_id)",
+    def _resume(self, record: ResumeRecord | None) -> dict | None:
+        if record is None:
+            return None
+        application = self.session.get(CandidateRecord, record.candidate_id)
+        return {
+            "resume_id": str(record.id),
+            "application_id": str(record.candidate_id),
+            "candidate_user_id": str(application.candidate_user_id) if application and application.candidate_user_id is not None else "",
+            "uploaded_at": isoformat(record.uploaded_at),
+            "filename": record.filename,
+            "file_path": record.file_path,
+            "extracted_text": record.extracted_text,
+        }
+
+    def create(
+        self,
+        application_id: str,
+        filename: str,
+        file_path: str,
+        extracted_text: str,
+        uploaded_at: str,
+    ) -> dict:
+        candidate_id = integer_id(application_id)
+        if candidate_id is None:
+            raise ValueError("Application ID is invalid.")
+        record = ResumeRecord(
+            candidate_id=candidate_id,
+            filename=filename,
+            file_path=file_path,
+            extracted_text=extracted_text,
+            uploaded_at=datetime_value(uploaded_at) or utcnow(),
         )
-        for offset in range(0, len(extracted_text), 70000):
-            self.table.put_item(Item={
-                "resume_id": metadata["resume_id"],
-                "SK": f"TEXT#{offset // 70000:06d}",
-                "text": extracted_text[offset:offset + 70000],
-            })
+        self.session.add(record)
+        self.session.flush()
+        return self._resume(record)
 
     def get(self, resume_id: str) -> dict | None:
-        response = self.table.get_item(
-            Key={"resume_id": str(resume_id), "SK": "RESUME"},
-            ConsistentRead=True,
-        )
-        return response.get("Item")
+        record_id = integer_id(resume_id)
+        return self._resume(self.session.get(ResumeRecord, record_id)) if record_id is not None else None
 
     def get_text(self, resume_id: str) -> str:
-        items = query_all(
-            self.table,
-            KeyConditionExpression=Key("resume_id").eq(str(resume_id)) & Key("SK").begins_with("TEXT#"),
-            ConsistentRead=True,
-        )
-        return "".join(item.get("text", "") for item in sorted(items, key=lambda item: item["SK"]))
+        record_id = integer_id(resume_id)
+        record = self.session.get(ResumeRecord, record_id) if record_id is not None else None
+        return record.extracted_text if record else ""
 
     def list_for_application(self, application_id: str) -> list[dict]:
-        return query_all(
-            self.table,
-            IndexName="application-uploaded-index",
-            KeyConditionExpression=Key("application_id").eq(str(application_id)),
-            ScanIndexForward=False,
+        candidate_id = integer_id(application_id)
+        if candidate_id is None:
+            return []
+        records = self.session.scalars(
+            select(ResumeRecord)
+            .where(ResumeRecord.candidate_id == candidate_id)
+            .order_by(ResumeRecord.uploaded_at.desc(), ResumeRecord.id.desc())
         )
+        return [self._resume(record) for record in records]
 
     def list_for_candidate(self, candidate_user_id: str) -> list[dict]:
-        return query_all(
-            self.table,
-            IndexName="candidate-uploaded-index",
-            KeyConditionExpression=Key("candidate_user_id").eq(str(candidate_user_id)),
-            ScanIndexForward=False,
+        user_id = integer_id(candidate_user_id)
+        if user_id is None:
+            return []
+        records = self.session.scalars(
+            select(ResumeRecord)
+            .join(CandidateRecord, CandidateRecord.id == ResumeRecord.candidate_id)
+            .where(CandidateRecord.candidate_user_id == user_id)
+            .order_by(ResumeRecord.uploaded_at.desc(), ResumeRecord.id.desc())
         )
-
-    def delete(self, resume_id: str) -> None:
-        items = query_all(
-            self.table,
-            KeyConditionExpression=Key("resume_id").eq(str(resume_id)),
-            ConsistentRead=True,
-        )
-        with self.table.batch_writer() as batch:
-            for item in items:
-                batch.delete_item(Key={"resume_id": item["resume_id"], "SK": item["SK"]})
+        return [self._resume(record) for record in records]

@@ -1,3 +1,3 @@
-from backend.sqlite_export import export_sqlite_to_dynamodb
+from backend.database import initialize_database
 
-__all__ = ["export_sqlite_to_dynamodb"]
+__all__ = ["initialize_database"]

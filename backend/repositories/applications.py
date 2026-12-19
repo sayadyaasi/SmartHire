@@ -1,206 +1,213 @@
-from datetime import datetime, timezone
-from decimal import Decimal
-from uuid import uuid4
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from boto3.dynamodb.conditions import Key
-from boto3.dynamodb.types import TypeSerializer
-
-from backend.repositories.common import query_all
-
-
-_serializer = TypeSerializer()
-
-
-def _decimal_values(value):
-    if isinstance(value, float):
-        return Decimal(str(value))
-    if isinstance(value, dict):
-        return {key: _decimal_values(child) for key, child in value.items()}
-    if isinstance(value, list):
-        return [_decimal_values(child) for child in value]
-    return value
-
-
-def _attribute_values(item: dict) -> dict:
-    return {key: _serializer.serialize(value) for key, value in _decimal_values(item).items()}
-
-
-def _score_sort_key(score: float | None, submitted_at: str, application_id: str) -> str:
-    return f"{(score if score is not None else -1):06.2f}#{submitted_at}#{application_id}"
+from backend.models import (
+    AnalysisResultRecord,
+    CandidateRecord,
+    ResumeRecord,
+    UploadHistoryRecord,
+    utcnow,
+)
+from backend.repositories.common import datetime_value, integer_id, isoformat, json_list, json_text
 
 
 class ApplicationsRepository:
-    def __init__(self, table, client, resumes_table):
-        self.table = table
-        self.client = client
-        self.resumes_table = resumes_table
+    def __init__(self, session: Session):
+        self.session = session
+
+    @staticmethod
+    def _analysis(record: AnalysisResultRecord | None) -> dict | None:
+        if record is None:
+            return None
+        return {
+            "resume_id": str(record.resume_id),
+            "job_id": str(record.job_id),
+            "score": float(record.score),
+            "similarity_score": float(record.similarity_score),
+            "skill_coverage": float(record.skill_coverage),
+            "matched_skills": json_list(record.matched_skills),
+            "missing_skills": json_list(record.missing_skills),
+            "category": record.category,
+            "analyzed_at": isoformat(record.analyzed_at),
+        }
+
+    def _application(self, record: CandidateRecord) -> dict:
+        resumes = list(self.session.scalars(
+            select(ResumeRecord)
+            .where(ResumeRecord.candidate_id == record.id)
+            .order_by(ResumeRecord.uploaded_at.asc(), ResumeRecord.id.asc())
+        ))
+        analysis_record = self.session.scalar(
+            select(AnalysisResultRecord)
+            .where(AnalysisResultRecord.candidate_id == record.id)
+            .order_by(AnalysisResultRecord.analyzed_at.desc(), AnalysisResultRecord.id.desc())
+            .limit(1)
+        )
+        return {
+            "application_id": str(record.id),
+            "id": str(record.id),
+            "recruiter_id": str(record.user_id),
+            "candidate_user_id": str(record.candidate_user_id) if record.candidate_user_id is not None else "",
+            "job_id": str(record.job_id) if record.job_id is not None else None,
+            "name": record.name,
+            "email": record.email or "",
+            "skills": json_list(record.skills),
+            "qualifications": json_list(record.qualifications),
+            "experience_years": record.experience_years,
+            "status": record.status,
+            "created_at": isoformat(record.created_at),
+            "submitted_at": isoformat(record.created_at),
+            "resume_ids": [str(resume.id) for resume in resumes],
+            "resume_count": len(resumes),
+            "latest_resume_id": str(resumes[-1].id) if resumes else None,
+            "analysis": self._analysis(analysis_record),
+        }
 
     def get(self, application_id: str) -> dict | None:
-        response = self.table.get_item(
-            Key={"application_id": str(application_id), "SK": "APPLICATION"},
-            ConsistentRead=True,
-        )
-        return response.get("Item")
+        record_id = integer_id(application_id)
+        record = self.session.get(CandidateRecord, record_id) if record_id is not None else None
+        return self._application(record) if record else None
 
     def analyses(self, application_id: str) -> list[dict]:
-        return query_all(
-            self.table,
-            KeyConditionExpression=Key("application_id").eq(str(application_id)) & Key("SK").begins_with("ANALYSIS#"),
-            ConsistentRead=True,
+        record_id = integer_id(application_id)
+        if record_id is None:
+            return []
+        records = self.session.scalars(
+            select(AnalysisResultRecord)
+            .where(AnalysisResultRecord.candidate_id == record_id)
+            .order_by(AnalysisResultRecord.analyzed_at.desc(), AnalysisResultRecord.id.desc())
         )
+        return [self._analysis(record) for record in records]
 
     def list_for_recruiter(self, recruiter_id: str) -> list[dict]:
-        return query_all(
-            self.table,
-            IndexName="recruiter-created-index",
-            KeyConditionExpression=Key("recruiter_id").eq(str(recruiter_id)),
-            ScanIndexForward=False,
+        owner_id = integer_id(recruiter_id)
+        if owner_id is None:
+            return []
+        records = self.session.scalars(
+            select(CandidateRecord)
+            .where(CandidateRecord.user_id == owner_id)
+            .order_by(CandidateRecord.created_at.desc(), CandidateRecord.id.desc())
         )
+        return [self._application(record) for record in records]
 
     def list_for_candidate(self, candidate_user_id: str) -> list[dict]:
-        return query_all(
-            self.table,
-            IndexName="candidate-submitted-index",
-            KeyConditionExpression=Key("candidate_user_id").eq(str(candidate_user_id)),
-            ScanIndexForward=False,
+        user_id = integer_id(candidate_user_id)
+        if user_id is None:
+            return []
+        records = self.session.scalars(
+            select(CandidateRecord)
+            .where(CandidateRecord.candidate_user_id == user_id)
+            .order_by(CandidateRecord.created_at.desc(), CandidateRecord.id.desc())
         )
+        return [self._application(record) for record in records]
 
     def list_upload_history(self, recruiter_id: str, limit: int = 8) -> list[dict]:
-        items = query_all(
-            self.table,
-            KeyConditionExpression=Key("application_id").eq(f"RECRUITER#{recruiter_id}") & Key("SK").begins_with("ACTIVITY#"),
-            ScanIndexForward=False,
+        owner_id = integer_id(recruiter_id)
+        if owner_id is None:
+            return []
+        records = self.session.scalars(
+            select(UploadHistoryRecord)
+            .where(UploadHistoryRecord.user_id == owner_id)
+            .order_by(UploadHistoryRecord.uploaded_at.desc(), UploadHistoryRecord.id.desc())
+            .limit(limit)
         )
-        return items[:limit]
+        result = []
+        for item in records:
+            candidate = self.session.get(CandidateRecord, item.candidate_id) if item.candidate_id is not None else None
+            result.append({
+                "filename": item.filename,
+                "candidate_name": candidate.name if candidate else "Candidate",
+                "candidate_user_id": str(candidate.candidate_user_id) if candidate and candidate.candidate_user_id else "",
+                "status": item.status,
+                "message": item.message or "",
+                "uploaded_at": isoformat(item.uploaded_at),
+            })
+        return result
 
-    def create_application(self, application: dict, analysis: dict, activity: dict) -> None:
-        application_id = str(application["application_id"])
-        candidate_id = str(application["candidate_user_id"])
-        job_id = str(application["job_id"])
-        lock = {
-            "application_id": f"APPLY#{candidate_id}#{job_id}",
-            "SK": "UNIQUE",
-            "created_application_id": application_id,
-        }
-        analysis_item = {
-            "application_id": application_id,
-            "SK": f"ANALYSIS#{analysis['resume_id']}#{analysis['analyzed_at']}",
-            **analysis,
-        }
-        activity_item = {
-            "application_id": f"RECRUITER#{application['recruiter_id']}",
-            "SK": f"ACTIVITY#{activity['uploaded_at']}#{uuid4().hex}",
-            **activity,
-        }
-        self.client.transact_write_items(TransactItems=[
-            {
-                "Put": {
-                    "TableName": self.table.name,
-                    "Item": _attribute_values(lock),
-                    "ConditionExpression": "attribute_not_exists(application_id)",
-                }
-            },
-            {
-                "Put": {
-                    "TableName": self.table.name,
-                    "Item": _attribute_values(application),
-                    "ConditionExpression": "attribute_not_exists(application_id)",
-                }
-            },
-            {
-                "Put": {
-                    "TableName": self.table.name,
-                    "Item": _attribute_values(analysis_item),
-                }
-            },
-            {
-                "Put": {
-                    "TableName": self.table.name,
-                    "Item": _attribute_values(activity_item),
-                }
-            },
-        ])
+    def create_application(
+        self,
+        *,
+        recruiter_id: str,
+        candidate_user_id: str,
+        job_id: str,
+        name: str,
+        email: str | None,
+        skills: list[str],
+        status: str,
+        created_at: str,
+    ) -> dict:
+        owner_id = integer_id(recruiter_id)
+        candidate_id = integer_id(candidate_user_id)
+        job_record_id = integer_id(job_id)
+        if owner_id is None or candidate_id is None or job_record_id is None:
+            raise ValueError("Application account or job ID is invalid.")
+        record = CandidateRecord(
+            user_id=owner_id,
+            candidate_user_id=candidate_id,
+            job_id=job_record_id,
+            name=name,
+            email=email,
+            skills=json_text(skills),
+            qualifications="[]",
+            experience_years=None,
+            status=status,
+            created_at=datetime_value(created_at) or utcnow(),
+        )
+        self.session.add(record)
+        self.session.flush()
+        return self._application(record)
+
+    def create_analysis(self, application_id: str, resume_id: str, job_id: str, values: dict) -> dict:
+        app_id = integer_id(application_id)
+        resume_record_id = integer_id(resume_id)
+        job_record_id = integer_id(job_id)
+        if app_id is None or resume_record_id is None or job_record_id is None:
+            raise ValueError("Analysis application, resume, or job ID is invalid.")
+        record = AnalysisResultRecord(
+            candidate_id=app_id,
+            resume_id=resume_record_id,
+            job_id=job_record_id,
+            score=float(values["score"]),
+            similarity_score=float(values["similarity_score"]),
+            skill_coverage=float(values["skill_coverage"]),
+            matched_skills=json_text(values.get("matched_skills", [])),
+            missing_skills=json_text(values.get("missing_skills", [])),
+            category=values["category"],
+            analyzed_at=utcnow(),
+        )
+        self.session.add(record)
+        self.session.flush()
+        return self._analysis(record)
+
+    def create_upload_history(
+        self,
+        recruiter_id: str,
+        application_id: str,
+        filename: str,
+        status: str,
+        message: str,
+        uploaded_at: str,
+    ) -> None:
+        owner_id = integer_id(recruiter_id)
+        candidate_id = integer_id(application_id)
+        if owner_id is None or candidate_id is None:
+            raise ValueError("Upload history account or application ID is invalid.")
+        self.session.add(UploadHistoryRecord(
+            user_id=owner_id,
+            candidate_id=candidate_id,
+            filename=filename,
+            status=status,
+            message=message,
+            uploaded_at=datetime_value(uploaded_at) or utcnow(),
+        ))
+        self.session.flush()
 
     def update_status(self, application: dict, status: str, recruiter_id: str) -> dict | None:
-        item = {
-            **application,
-            "status": status,
-            "recruiter_status_key": f"{recruiter_id}#{status}",
-        }
-        self.table.put_item(
-            Item=item,
-            ConditionExpression="recruiter_id = :recruiter_id",
-            ExpressionAttributeValues={":recruiter_id": str(recruiter_id)},
-        )
-        return item
-
-    def import_application(self, application: dict, analyses: list[dict]) -> None:
-        batch_items = [application]
-        batch_items.extend(analyses)
-        if application.get("job_id") and not str(application["candidate_user_id"]).startswith("LEGACY-UNLINKED#"):
-            batch_items.append({
-                "application_id": f"APPLY#{application['candidate_user_id']}#{application['job_id']}",
-                "SK": "UNIQUE",
-                "created_application_id": application["application_id"],
-            })
-        with self.table.batch_writer() as batch:
-            for item in batch_items:
-                batch.put_item(Item=_decimal_values(item))
-
-    def import_activity(self, item: dict) -> None:
-        self.table.put_item(Item=item)
-
-
-def make_application(
-    *,
-    application_id: str,
-    recruiter_id: str,
-    candidate_user_id: str,
-    job_id: str | None,
-    name: str,
-    email: str | None,
-    skills: list[str],
-    status: str,
-    created_at: str,
-    resume_ids: list[str] | None = None,
-    analysis: dict | None = None,
-) -> dict:
-    submitted_at = created_at or datetime.now(timezone.utc).isoformat()
-    score = analysis.get("score") if analysis else None
-    item = {
-        "application_id": str(application_id),
-        "SK": "APPLICATION",
-        "recruiter_id": str(recruiter_id),
-        "candidate_user_id": str(candidate_user_id),
-        "name": name,
-        "email": email or "",
-        "skills": skills,
-        "status": status,
-        "created_at": submitted_at,
-        "submitted_at": submitted_at,
-        "created_at_application_id": f"{submitted_at}#{application_id}",
-        "submitted_at_application_id": f"{submitted_at}#{application_id}",
-        "recruiter_status_key": f"{recruiter_id}#{status}",
-        "score_sort_key": _score_sort_key(score, submitted_at, str(application_id)),
-        "resume_ids": list(resume_ids or []),
-        "resume_count": len(resume_ids or []),
-        "latest_resume_id": (resume_ids or [None])[-1],
-        "analysis": analysis or {},
-    }
-    if job_id is not None:
-        item["job_id"] = str(job_id)
-    return item
-
-
-def make_analysis(resume_id: str, job_id: str, analysis_data: dict, analyzed_at: str | None = None) -> dict:
-    return {
-        "resume_id": str(resume_id),
-        "job_id": str(job_id),
-        "score": float(analysis_data["score"]),
-        "similarity_score": float(analysis_data["similarity_score"]),
-        "skill_coverage": float(analysis_data["skill_coverage"]),
-        "matched_skills": list(analysis_data.get("matched_skills", [])),
-        "missing_skills": list(analysis_data.get("missing_skills", [])),
-        "category": analysis_data["category"],
-        "analyzed_at": analyzed_at or datetime.now(timezone.utc).isoformat(),
-    }
+        application_id = integer_id(application["application_id"])
+        owner_id = integer_id(recruiter_id)
+        record = self.session.get(CandidateRecord, application_id) if application_id is not None else None
+        if record is None or owner_id is None or record.user_id != owner_id:
+            return None
+        record.status = status
+        self.session.flush()
+        return self._application(record)

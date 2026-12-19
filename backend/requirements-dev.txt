@@ -1,2 +1,1 @@
 -r requirements.txt
-moto[dynamodb]>=5.0,<6.0
