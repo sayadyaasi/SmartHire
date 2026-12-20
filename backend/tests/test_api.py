@@ -10,6 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from backend.database import create_database_engine, get_db, initialize_database
 from backend.main import app
 from backend.models import CandidateRecord, UserRecord
+from backend.ranking import normalize_required_skills, rank_resume
 from backend.repositories.core import SQLiteRepositories
 from backend.security import hash_password, verify_password
 
@@ -102,6 +103,57 @@ class ResumeAIAPITests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
+
+    def test_requirement_normalization_handles_bullets_separate_skills_and_aliases(self):
+        bullet_requirements = [
+            "Required skills:\n\u2022 Python\n\u2022 SQL\n- FastAPI - REST APIs - HTML and CSS - JavaScript - Git and GitHub"
+        ]
+        expected = [
+            "Python", "SQL", "FastAPI", "REST API", "HTML", "CSS",
+            "JavaScript", "Git", "GitHub",
+        ]
+        self.assertEqual(normalize_required_skills(bullet_requirements), expected)
+        self.assertEqual(
+            normalize_required_skills([
+                "Python", "SQL", "FastAPI", "REST APIs", "HTML/CSS",
+                "HTML and CSS", "JavaScript", "Git", "GitHub",
+            ]),
+            expected,
+        )
+
+        result = rank_resume(
+            "Python SQL FastAPI REST APIs HTML/CSS JavaScript Git GitHub",
+            "Python SQL FastAPI REST APIs HTML and CSS JavaScript Git and GitHub",
+            bullet_requirements,
+        )
+        self.assertEqual(result["matched_skills"], expected)
+        self.assertEqual(result["missing_skills"], [])
+        self.assertEqual(result["skill_coverage"], 100.0)
+
+    def test_job_create_and_update_normalize_pasted_bullet_requirements(self):
+        self.register()
+        payload = {
+            "title": "Python Engineer",
+            "description": "Build reliable services using Python and modern web technologies.",
+            "required_skills": [
+                "- Python - SQL - FastAPI - REST APIs - HTML/CSS - JavaScript - Git and GitHub"
+            ],
+        }
+        created = self.client.post("/api/jobs", json=payload)
+        self.assertEqual(created.status_code, 201, created.text)
+        expected = [
+            "Python", "SQL", "FastAPI", "REST API", "HTML", "CSS",
+            "JavaScript", "Git", "GitHub",
+        ]
+        self.assertEqual(created.json()["required_skills"], expected)
+
+        payload["required_skills"] = [
+            "Python", "SQL", "FastAPI", "REST APIs", "HTML and CSS",
+            "JavaScript", "Git and GitHub",
+        ]
+        updated = self.client.put(f"/api/jobs/{created.json()['id']}", json=payload)
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["required_skills"], expected)
 
     def test_auth_roles_logout_and_authorization(self):
         candidate = self.register(role="candidate", email="person@example.com", name="Jordan Person")

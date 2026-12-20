@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from backend.database import get_db
 from backend.models import User
+from backend.ranking import normalize_required_skills
 from backend.schemas import JobInput, JobStatusInput
 from backend.security import get_current_user, require_role
 
@@ -25,7 +26,7 @@ def _job_values(payload: JobInput) -> dict:
     return {
         "title": payload.title.strip(),
         "description": payload.description.strip(),
-        "required_skills": list(dict.fromkeys(skill.strip() for skill in payload.required_skills if skill.strip())),
+        "required_skills": normalize_required_skills(payload.required_skills),
         "qualifications": payload.qualifications.strip(),
         "experience": payload.experience.strip(),
     }

@@ -9,7 +9,7 @@ SKILL_TERMS = (
     "MySQL", "SQLite", "MongoDB", "AWS", "Azure", "GCP", "Docker", "Kubernetes",
     "React", "Node.js", "FastAPI", "Django", "Flask", "REST API", "GraphQL",
     "Machine Learning", "Deep Learning", "NLP", "TensorFlow", "PyTorch", "Scikit-learn",
-    "Pandas", "NumPy", "Git", "Linux", "Excel", "Power BI", "Tableau", "HTML", "CSS",
+    "Pandas", "NumPy", "Git", "GitHub", "Linux", "Excel", "Power BI", "Tableau", "HTML", "CSS",
     "Agile", "Communication", "Project Management",
 )
 EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
@@ -48,7 +48,8 @@ def extract_name(text: str) -> str | None:
 def extract_skills(text: str) -> list[str]:
     found = []
     for skill in SKILL_TERMS:
-        pattern = rf"(?<!\w){re.escape(skill)}(?!\w)"
+        plural_suffix = r"s?" if skill == "REST API" else ""
+        pattern = rf"(?<!\w){re.escape(skill)}{plural_suffix}(?!\w)"
         matches = list(re.finditer(pattern, text, flags=re.IGNORECASE))
         if any(
             not re.search(
